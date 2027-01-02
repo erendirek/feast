@@ -20,15 +20,20 @@ from feast import (
     FeatureView,
     Field,
     FileSource,
+    PushSource,
+    StreamFeatureView,
 )
 from feast import offline_server as offline_server_module
 from feast.errors import DataSourceObjectNotFoundException, FeastPermissionError
+from feast.infra.offline_stores.file_source import SavedDatasetFileStorage
 from feast.infra.offline_stores.remote import (
     RemoteOfflineStore,
     RemoteOfflineStoreConfig,
     _call_exchange,
+    _call_put,
     _create_retrieval_metadata,
 )
+from feast.labeling import LabelView
 from feast.offline_server import (
     OfflineServer,
     _configure_grpc_fips,
@@ -38,7 +43,7 @@ from feast.offline_server import (
 )
 from feast.permissions.action import AuthzedAction
 from feast.repo_config import RepoConfig
-from feast.types import Float64, Int64
+from feast.types import Float64, Int64, String
 from feast.value_type import ValueType
 
 
@@ -838,3 +843,225 @@ def test_remote_historical_features_use_the_projection_join_key_map(
     expected = [(1, 10.0), (2, 20.0)]
     assert sorted(zip(local_df["origin_id"], local_df["temperature"])) == expected
     assert sorted(zip(remote_df["origin_id"], remote_df["temperature"])) == expected
+
+
+@pytest.fixture
+def stores_with_every_view_type(tmp_path):
+    """The same repo, read directly and through an offline server."""
+    event_timestamp = datetime.now(tz=timezone.utc).replace(microsecond=0)
+
+    def push_source(name: str, **columns) -> PushSource:
+        path = str(tmp_path / f"{name}.parquet")
+        pd.DataFrame(
+            {
+                "driver_id": [1, 2],
+                "event_timestamp": [event_timestamp - timedelta(hours=1)] * 2,
+                **columns,
+            }
+        ).to_parquet(path)
+        return PushSource(
+            name=name,
+            batch_source=FileSource(
+                name=f"{name}_batch", path=path, timestamp_field="event_timestamp"
+            ),
+        )
+
+    driver = Entity(name="driver", join_keys=["driver_id"], value_type=ValueType.INT64)
+    clicks = StreamFeatureView(
+        name="driver_clicks",
+        entities=[driver],
+        ttl=timedelta(days=1),
+        schema=[Field(name="clicks", dtype=Int64)],
+        source=push_source("clicks", clicks=[5, 6]),
+    )
+    labels = LabelView(
+        name="driver_labels",
+        entities=[driver],
+        ttl=timedelta(days=1),
+        schema=[
+            Field(name="driver_id", dtype=Int64),
+            Field(name="reward", dtype=String),
+            Field(name="labeler", dtype=String),
+        ],
+        source=push_source("labels", reward=["good", "bad"], labeler=["a", "a"]),
+    )
+    services = [
+        FeatureService(name="aliased_stream_view", features=[clicks.with_name("web")]),
+        FeatureService(name="label_view", features=[labels]),
+    ]
+
+    def repo_config(offline_store) -> RepoConfig:
+        return RepoConfig(
+            project="remote_view_types",
+            registry=str(tmp_path / "registry.db"),
+            provider="local",
+            online_store={"type": "sqlite", "path": str(tmp_path / "online.db")},
+            offline_store=offline_store,
+            entity_key_serialization_version=3,
+            repo_path=str(tmp_path),
+        )
+
+    store = FeatureStore(config=repo_config({"type": "file"}))
+    store.apply([driver, clicks, labels, *services])
+    _init_auth_manager(store=store)
+    server = OfflineServer(store=store, location="grpc+tcp://localhost:0")
+    remote_store = FeatureStore(
+        config=repo_config(
+            RemoteOfflineStoreConfig(type="remote", host="localhost", port=server.port)
+        )
+    )
+    try:
+        yield store, remote_store, event_timestamp
+    finally:
+        server.shutdown()
+
+
+@pytest.mark.parametrize(
+    "service_name, column, expected",
+    [
+        ("aliased_stream_view", "web__clicks", [(1, 5), (2, 6)]),
+        ("label_view", "driver_labels__reward", [(1, "good"), (2, "bad")]),
+    ],
+)
+def test_remote_historical_features_find_every_view_type(
+    stores_with_every_view_type, service_name, column, expected
+) -> None:
+    store, remote_store, event_timestamp = stores_with_every_view_type
+    entity_df = pd.DataFrame(
+        {"driver_id": [1, 2], "event_timestamp": [event_timestamp] * 2}
+    )
+
+    for fs in (store, remote_store):
+        df = fs.get_historical_features(
+            entity_df=entity_df,
+            features=fs.get_feature_service(service_name),
+            full_feature_names=True,
+        ).to_df()
+        assert sorted(zip(df["driver_id"], df[column])) == expected
+
+
+def test_remote_write_to_a_label_view(stores_with_every_view_type) -> None:
+    store, remote_store, event_timestamp = stores_with_every_view_type
+
+    remote_store.write_to_offline_store(
+        "driver_labels",
+        pd.DataFrame(
+            {
+                "driver_id": [1],
+                "event_timestamp": [event_timestamp],
+                "reward": ["bad"],
+                "labeler": ["b"],
+            }
+        ),
+    )
+
+    labels = pd.read_parquet(store.get_label_view("driver_labels").batch_source.path)
+    assert sorted(zip(labels["driver_id"], labels["reward"], labels["labeler"])) == [
+        (1, "bad", "b"),
+        (1, "good", "a"),
+        (2, "bad", "a"),
+    ]
+
+
+@pytest.fixture
+def pull_persist_stores(tmp_path):
+    """A repo with a source and a persist destination, and a remote client for it."""
+    now = datetime.now(tz=timezone.utc).replace(microsecond=0)
+
+    def file_source(filename: str, driver_ids: list) -> FileSource:
+        path = str(tmp_path / filename)
+        pd.DataFrame(
+            {
+                "driver_id": driver_ids,
+                "rate": [0.5] * len(driver_ids),
+                "event_timestamp": [now - timedelta(hours=1)] * len(driver_ids),
+            }
+        ).to_parquet(path)
+        # Named after its path, like the data source of a SavedDatasetFileStorage.
+        return FileSource(path=path, timestamp_field="event_timestamp")
+
+    def repo_config(offline_store) -> RepoConfig:
+        return RepoConfig(
+            project="remote_persist",
+            registry=str(tmp_path / "registry.db"),
+            provider="local",
+            online_store={"type": "sqlite", "path": str(tmp_path / "online.db")},
+            offline_store=offline_store,
+            entity_key_serialization_version=3,
+            repo_path=str(tmp_path),
+        )
+
+    source = file_source("source.parquet", [1, 2])
+    destination = file_source("destination.parquet", [9])
+    store = FeatureStore(config=repo_config({"type": "file"}))
+    store.apply([source, destination])
+    _init_auth_manager(store=store)
+    server = OfflineServer(store=store, location="grpc+tcp://localhost:0")
+    config = repo_config(
+        RemoteOfflineStoreConfig(type="remote", host="localhost", port=server.port)
+    )
+    try:
+        yield config, source, destination, now
+    finally:
+        server.shutdown()
+
+
+def _remote_pull(api: str, config: RepoConfig, source: FileSource, now: datetime):
+    return getattr(RemoteOfflineStore, api)(
+        config=config,
+        data_source=source,
+        join_key_columns=["driver_id"],
+        feature_name_columns=["rate"],
+        timestamp_field="event_timestamp",
+        created_timestamp_column=None,
+        start_date=now - timedelta(days=1),
+        end_date=now,
+    )
+
+
+_PULL_APIS = ["pull_latest_from_table_or_query", "pull_all_from_table_or_query"]
+
+
+@pytest.mark.parametrize("api", _PULL_APIS)
+def test_remote_persist_of_a_pull_writes_to_the_destination(
+    pull_persist_stores, api
+) -> None:
+    config, source, destination, now = pull_persist_stores
+    with open(source.path, "rb") as f:
+        source_before = f.read()
+
+    _remote_pull(api, config, source, now).persist(
+        SavedDatasetFileStorage(path=destination.path), allow_overwrite=True
+    )
+
+    with open(source.path, "rb") as f:
+        assert f.read() == source_before
+    assert sorted(pd.read_parquet(destination.path)["driver_id"]) == [1, 2]
+
+
+@pytest.mark.parametrize("api", _PULL_APIS)
+def test_persist_rejects_a_pull_without_a_separate_destination(
+    pull_persist_stores, api
+) -> None:
+    """Older clients replace the destination with the source of the pull."""
+    config, source, destination, now = pull_persist_stores
+    with open(source.path, "rb") as f:
+        source_before = f.read()
+    job = _remote_pull(api, config, source, now)
+
+    with pytest.raises(Exception, match="Upgrade the Feast client"):
+        _call_put(
+            api="persist",
+            api_parameters={
+                "allow_overwrite": True,
+                "timeout": None,
+                **job.api_parameters,
+                "retrieve_func": api,
+            },
+            client=job.client,
+            entity_df=None,
+            table=None,
+        )
+
+    with open(source.path, "rb") as f:
+        assert f.read() == source_before
