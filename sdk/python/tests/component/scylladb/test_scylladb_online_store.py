@@ -384,7 +384,12 @@ def test_vector_search(docker_config):
             )
         store.online_write_batch(cfg, fv, batch, None)
 
-        # Wait for the vector index to finish building (up to 60 s).
+        # Wait for ScyllaDB to find the Vector Store and build the index (up to 60 s).
+        not_ready = (
+            "still being constructed",
+            "missing index",
+            "could not be fetched from DNS",
+        )
         deadline = time.time() + 60
         results = None
         while time.time() < deadline:
@@ -398,7 +403,7 @@ def test_vector_search(docker_config):
                 )
                 break  # index is ready
             except Exception as exc:
-                if "still being constructed" in str(exc) or "missing index" in str(exc):
+                if any(message in str(exc) for message in not_ready):
                     time.sleep(2)
                 else:
                     raise
